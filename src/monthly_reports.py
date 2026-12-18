@@ -20,7 +20,11 @@ from src.db import (
     upsert_setting_json,
     utc_now,
 )
-from src.monthly_report_codex import CodexResult, generate_editorial_analysis
+from src.monthly_report_codex import (
+    CodexResult,
+    generate_editorial_analysis,
+    summarize_codex_failure,
+)
 from src.sync import run_sync
 
 logger = logging.getLogger(__name__)
@@ -909,7 +913,15 @@ def report_status(db_path: str, *, month: date | None = None) -> dict[str, Any]:
                 "analysisSource": row["analysis_source"],
                 "generatedAt": row["generated_at"],
                 "emailedAt": row["emailed_at"],
-                "warnings": json.loads(row["warnings_json"]),
+                "warnings": [
+                    "Codex unavailable: "
+                    + summarize_codex_failure(
+                        warning.removeprefix("Codex unavailable: ")
+                    )
+                    if warning.startswith("Codex unavailable: ")
+                    else warning
+                    for warning in json.loads(row["warnings_json"])
+                ],
                 "downloadUrl": f"/api/monthly-reports/{row['report_month']}/pdf",
             }
         }

@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import pytest
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import src.monthly_reports as monthly_reports
 from src.db import connect_db, init_db, upsert_daily_metrics, upsert_setting_json
-from src.monthly_report_codex import generate_editorial_analysis
+from src.monthly_report_codex import (
+    generate_editorial_analysis,
+    summarize_codex_failure,
+)
 from src.monthly_report_pdf import render_monthly_report
 from src.monthly_reports import (
     build_monthly_snapshot,
@@ -234,6 +238,78 @@ def test_codex_analysis_validates_json_and_falls_back(tmp_path: Path) -> None:
     )
     assert failed.source == "deterministic"
     assert failed.analysis == fallback
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        (
+            'ERROR: {"message":"The model requires a newer version of Codex."}',
+            "needs an update",
+        ),
+        ('ERROR: {"status":401,"message":"Unauthorized"}', "sign-in expired"),
+        ('ERROR: {"status":429}', "usage limit reached"),
+        ("ERROR: private server detail", "Report writing failed"),
+    ],
+)
+def test_codex_errors_do_not_expose_transcripts(detail: str, expected: str) -> None:
+    transcript = (
+        "OpenAI Codex v0.147.0\nuser\n<report_data>private health data</report_data>\n"
+        + detail
+    )
+    warning = summarize_codex_failure(transcript)
+    assert expected in warning
+    assert "private" not in warning
+    assert "OpenAI Codex" not in warning
+    assert summarize_codex_failure(warning) == warning
+
+
+def test_codex_timeout_does_not_expose_prompt() -> None:
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 120, stderr="private health data")
+
+    result = generate_editorial_analysis({}, {}, runner=timed_out)
+    assert result.source == "deterministic"
+    assert result.warning == "Report writing timed out. Try generating the PDF again."
+
+
+def test_saved_codex_warnings_are_sanitized_without_rewriting_history(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "reports.db")
+    connection = connect_db(db_path)
+    init_db(connection)
+    warning = 'Codex unavailable: OpenAI Codex\n<report_data>private health data</report_data>\nERROR: {"message":"requires a newer version of Codex"}'
+    connection.execute(
+        """INSERT INTO monthly_reports
+        (report_month, period_start, period_end, status, analysis_source, snapshot_json, pdf_path, generated_at, warnings_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "2026-09",
+            "2026-09-01",
+            "2026-09-30",
+            "ready",
+            "deterministic",
+            "{}",
+            "report.pdf",
+            "2026-10-01",
+            json.dumps([warning, "Import failed"]),
+        ),
+    )
+    connection.commit()
+    report = monthly_reports.report_status(db_path)["report"]
+    assert "needs an update" in report["warnings"][0]
+    assert "private" not in json.dumps(report)
+    assert report["warnings"][1] == "Import failed"
+    assert (
+        json.loads(
+            connection.execute("SELECT warnings_json FROM monthly_reports").fetchone()[
+                0
+            ]
+        )[0]
+        == warning
+    )
+    connection.close()
 
 
 def test_pdf_renderer_adds_pages_instead_of_dropping_metrics(tmp_path: Path) -> None:

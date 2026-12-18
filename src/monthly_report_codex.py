@@ -114,14 +114,61 @@ def generate_editorial_analysis(
                 timeout=timeout_seconds,
             )
             if result.returncode != 0:
-                detail = (result.stderr or result.stdout).strip()
-                raise RuntimeError(detail or f"Codex exited with {result.returncode}")
+                return CodexResult(
+                    fallback,
+                    "deterministic",
+                    summarize_codex_failure(result.stderr or result.stdout),
+                )
             analysis = _validate_analysis(
                 json.loads(result_path.read_text(encoding="utf-8"))
             )
             return CodexResult(_use_calculated_points(analysis, fallback), "codex")
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        return CodexResult(fallback, "deterministic", str(exc))
+    except subprocess.TimeoutExpired:
+        warning = "Report writing timed out. Try generating the PDF again."
+    except FileNotFoundError as exc:
+        warning = (
+            "Codex CLI is not installed. Install it in the API image and rebuild."
+            if exc.filename == "codex"
+            else "Codex returned no report text. Try generating the PDF again."
+        )
+    except ValueError:
+        warning = "Codex returned invalid report text. Try generating the PDF again."
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        warning = "Report writing failed. Try generating the PDF again."
+    return CodexResult(fallback, "deterministic", warning)
+
+
+def summarize_codex_failure(detail: str) -> str:
+    """Return only known messages, never CLI transcripts or report data."""
+    # Old saved warnings contain the full prompt before the actual error.
+    detail = detail.rsplit("</report_data>", 1)[-1]
+    errors = " ".join(
+        line for line in detail.splitlines() if line.startswith("ERROR:")
+    ).lower()
+    safe_messages = (
+        "Report writing timed out. Try generating the PDF again.",
+        "Codex CLI is not installed. Install it in the API image and rebuild.",
+        "Codex returned no report text. Try generating the PDF again.",
+        "Codex returned invalid report text. Try generating the PDF again.",
+    )
+    if detail in safe_messages:
+        return detail
+    if "requires a newer version of codex" in errors or detail == (
+        "Codex needs an update. Upgrade the CLI in the API image and rebuild."
+    ):
+        return "Codex needs an update. Upgrade the CLI in the API image and rebuild."
+    if any(
+        term in errors
+        for term in ("401", "unauthorized", "not logged in", "token_expired")
+    ) or detail == ("Codex sign-in expired. Sign in again, then regenerate the PDF."):
+        return "Codex sign-in expired. Sign in again, then regenerate the PDF."
+    if any(
+        term in errors for term in ("429", "rate limit", "quota", "usage limit")
+    ) or detail == (
+        "Codex usage limit reached. Wait for your limit to reset, then regenerate the PDF."
+    ):
+        return "Codex usage limit reached. Wait for your limit to reset, then regenerate the PDF."
+    return "Report writing failed. Try generating the PDF again."
 
 
 def _build_prompt(snapshot: dict[str, Any]) -> str:
