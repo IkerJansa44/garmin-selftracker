@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
   fetchDashboardData: vi.fn(),
   fetchDashboardPlotSettings: vi.fn(),
   fetchDerivedPredictors: vi.fn(),
+  fetchMonthlyReportSettings: vi.fn(),
+  fetchMonthlyReportStatus: vi.fn(),
   fetchNotificationPreferences: vi.fn(),
   fetchQuestionSettings: vi.fn(),
   fetchWebPushPublicKey: vi.fn(),
@@ -116,7 +118,7 @@ function mockInitialLoads({
     records: generateMockRecords(2),
     importStatus: { state: "ok", lastImportAt: null, message: "Ready", errorDetail: null },
     notifications: { correlations: [...notifications] },
-    meta: { source: "test", days: 2, availableDays: 2 },
+    meta: { source: "test", days: 2, availableDays: 2, firstTrackedDate: shiftIsoDate(todayIso(), -15) },
     hrZoneBounds: null,
   };
   api.fetchDashboardData.mockResolvedValue(dashboard);
@@ -132,6 +134,8 @@ function mockInitialLoads({
   api.fetchCorrelationValues.mockResolvedValue({ values: [] });
   api.fetchQuestionSettings.mockResolvedValue({ questions: [JOURNAL_QUESTION] });
   api.fetchDerivedPredictors.mockResolvedValue({ definitions: [] });
+  api.fetchMonthlyReportSettings.mockResolvedValue({ enabled: false, sendAfter: "07:00" });
+  api.fetchMonthlyReportStatus.mockResolvedValue({ job: {}, codex: {}, report: null });
   api.fetchNotificationPreferences.mockResolvedValue({ email: true, iphone: false });
   api.fetchCheckinReminderSettings.mockResolvedValue(REMINDER_SETTINGS);
   api.fetchDashboardPlotSettings.mockImplementation(
@@ -467,6 +471,107 @@ describe("App persistence workflows", () => {
         expect.any(AbortSignal),
       ),
     );
+  });
+
+  it("requires explicit No and reapplication after edits, preserving individual answers", async () => {
+    setView("settings");
+    const user = userEvent.setup();
+    const yesterday = shiftIsoDate(todayIso(), -1);
+    api.saveQuestionSettings.mockImplementationOnce(async (questions) => ({
+      questions, backfill: { count: 7, entries: [] },
+    }));
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Add" }));
+    await user.selectOptions(screen.getByLabelText("Input type"), "boolean");
+    const checkbox = screen.getByRole("checkbox", { name: "Answer past days" });
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    const save = screen.getByRole("button", { name: "Save" });
+    const apply = screen.getByRole("button", { name: "Apply answer" });
+    const bulk = within(screen.getByRole("group", { name: "Answer" }));
+    const row = within(screen.getByRole("group", { name: "Previous days" }));
+    expect(apply).toBeDisabled();
+    expect(save).toBeDisabled();
+    expect(row.getAllByRole("button")).toHaveLength(7);
+    await user.click(bulk.getByRole("button", { name: "No" }));
+    await user.click(row.getByRole("button", { name: `${yesterday}, No` }));
+    const editor = within(screen.getByRole("group", { name: "Day answer" }));
+    await user.click(editor.getByRole("button", { name: "Yes" }));
+    await user.click(apply);
+    expect(save).toBeEnabled();
+    await user.click(bulk.getByRole("button", { name: "Yes" }));
+    expect(save).toBeDisabled();
+    await user.click(bulk.getByRole("button", { name: "No" }));
+    expect(row.getByRole("button", { name: `${yesterday}, Yes, override` })).toBeVisible();
+    await user.click(apply);
+    await user.type(screen.getByLabelText("Question prompt"), "?");
+    expect(save).toBeDisabled();
+    await user.click(apply);
+    expect(api.saveQuestionSettings).not.toHaveBeenCalled();
+    api.fetchCorrelationValues.mockRejectedValueOnce(new Error("Refresh unavailable"));
+    await user.click(save);
+    expect(await screen.findByText("Backfilled 7 previous days.")).toBeVisible();
+    expect(api.saveQuestionSettings).toHaveBeenCalledOnce();
+    expect(api.saveQuestionSettings.mock.calls[0][2]).toEqual({
+      questionId: api.saveQuestionSettings.mock.calls[0][0].at(-1).id,
+      value: false,
+      fromDate: shiftIsoDate(todayIso(), -7),
+      toDate: yesterday,
+      overrides: { [yesterday]: true },
+    });
+    expect(api.saveCheckIn).not.toHaveBeenCalled();
+    expect(api.saveCheckInDraft).not.toHaveBeenCalled();
+  });
+
+  it("clears overrides, bounds custom dates, and keeps opt-out saves unchanged", async () => {
+    setView("settings");
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Add" }));
+    const checkbox = screen.getByRole("checkbox", { name: "Answer past days" });
+    await user.click(checkbox);
+    const apply = screen.getByRole("button", { name: "Apply answer" });
+    await user.type(screen.getByPlaceholderText("Enter an answer"), "  ");
+    expect(apply).toBeDisabled();
+    await user.type(screen.getByPlaceholderText("Enter an answer"), "Sample");
+    const row = within(screen.getByRole("group", { name: "Previous days" }));
+    await user.click(row.getAllByRole("button")[0]);
+    const day = within(screen.getByRole("group", { name: "Day answer" }));
+    await user.type(day.getByRole("textbox"), " override");
+    await user.click(day.getByRole("button", { name: "Use bulk answer" }));
+    expect(row.queryByRole("button", { name: /override/ })).toBeNull();
+    await user.click(apply);
+    await user.selectOptions(screen.getByRole("combobox", { name: "Range" }), "custom");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: todayIso() } });
+    expect(apply).toBeDisabled();
+    await user.click(checkbox);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.saveQuestionSettings).toHaveBeenCalledWith(expect.any(Array));
+    expect(api.saveCheckIn).not.toHaveBeenCalled();
+  });
+
+  it("keeps the overlay scrollbar in sync with native horizontal scrolling", async () => {
+    setView("settings");
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Add" }));
+    await user.click(screen.getByRole("checkbox", { name: "Answer past days" }));
+    const row = screen.getByRole("group", { name: "Previous days" });
+    Object.defineProperties(row, {
+      clientWidth: { value: 240 },
+      scrollWidth: { value: 780 },
+    });
+    await user.selectOptions(screen.getByRole("combobox", { name: "Range" }), "14");
+    const slider = screen.getByRole("slider", { name: "Scroll previous days" });
+    expect(slider).toHaveAttribute("max", "540");
+    fireEvent.change(slider, { target: { value: "420" } });
+    expect(row.scrollLeft).toBe(420);
+    row.scrollLeft = 100;
+    fireEvent.scroll(row);
+    expect(slider).toHaveValue("100");
+    expect(row.closest("[data-swipe-ignore]")).not.toBeNull();
+    expect(within(row).getAllByRole("button")).toHaveLength(14);
   });
 
   it("persists question deletion immediately", async () => {

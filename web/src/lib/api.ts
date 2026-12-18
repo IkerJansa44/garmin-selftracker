@@ -38,6 +38,7 @@ interface DashboardMeta {
   source: string;
   days: number;
   availableDays: number;
+  firstTrackedDate?: string | null;
 }
 
 export interface DashboardApiResponse {
@@ -50,7 +51,16 @@ export interface DashboardApiResponse {
   hrZoneBounds: number[] | null;
 }
 
+export interface QuestionBackfillRequest {
+  questionId: string;
+  fromDate: string;
+  toDate: string;
+  value: string | number | boolean;
+  overrides: CheckInEntry["answers"];
+}
+
 export interface QuestionsApiResponse {
+  backfill?: { count: number; entries: CheckInEntry[] };
   questions: CheckInQuestion[];
   configured?: boolean;
 }
@@ -183,10 +193,11 @@ export async function saveDashboardPlotSettings(
 export async function saveQuestionSettings(
   questions: CheckInQuestion[],
   signal?: AbortSignal,
+  backfill?: QuestionBackfillRequest,
 ): Promise<QuestionsApiResponse> {
   return apiRequest("/api/questions", "Saving questions failed", {
     method: "PUT",
-    json: { questions },
+    json: { questions, backfill },
     signal,
   });
 }

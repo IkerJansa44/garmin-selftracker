@@ -4,12 +4,22 @@ import argparse
 import signal
 import tempfile
 import threading
-from datetime import date
+from datetime import date, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from src.api import ApiHandler
-from src.db import connect_db, init_db, upsert_setting_json, utc_now
+from src.db import (
+    connect_db,
+    init_db,
+    upsert_checkin_draft,
+    upsert_checkin_entry,
+    upsert_setting_json,
+    utc_now,
+)
+
+HISTORY_DAYS = 21
 
 TEST_QUESTIONS = [
     {
@@ -27,10 +37,20 @@ def seed_database(db_path: str) -> None:
     connection = connect_db(db_path)
     try:
         init_db(connection)
-        today = date.today().isoformat()
-        connection.execute(
+        today = date.today()
+        connection.executemany(
             "INSERT INTO daily_metrics (metric_date, steps, updated_at) VALUES (?, ?, ?)",
-            (today, 8_000, utc_now()),
+            [
+                ((today - timedelta(days=offset)).isoformat(), 8_000, utc_now())
+                for offset in range(HISTORY_DAYS + 1)
+            ],
+        )
+        sample_date = (today - timedelta(days=3)).isoformat()
+        upsert_checkin_entry(
+            connection, checkin_date=sample_date, answers={"journal": "Synthetic entry"}
+        )
+        upsert_checkin_draft(
+            connection, checkin_date=sample_date, answers={"journal": "Synthetic draft"}
         )
         upsert_setting_json(connection, "checkin_questions", TEST_QUESTIONS)
         connection.commit()
@@ -57,7 +77,11 @@ def main() -> None:
             lambda *_: threading.Thread(target=server.shutdown, daemon=True).start(),
         )
         try:
-            server.serve_forever()
+            with patch(
+                "src.api.codex_login_status",
+                return_value={"available": False, "authenticated": False},
+            ):
+                server.serve_forever()
         finally:
             server.server_close()
 

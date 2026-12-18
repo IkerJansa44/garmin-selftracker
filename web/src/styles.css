@@ -25,6 +25,13 @@ body,
   min-height: 100%;
 }
 
+@media (max-width: 639px) {
+  /* Keep controls brought into view (including on focus) above the floating tab bar. */
+  html {
+    scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+  }
+}
+
 body {
   margin: 0;
   background: radial-gradient(circle at 22% 0%, #ffffff 0%, #f6f4ef 52%, #ece9e0 100%);
@@ -121,4 +128,25 @@ textarea {
 
 .scrollbar-thin::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.backfill-scroll {
+  background: linear-gradient(var(--subsurface), var(--subsurface)) center / 100% 3px no-repeat;
+  --thumb-color: color-mix(in srgb, var(--accent) 70%, var(--subsurface));
+}
+
+.backfill-scroll::-webkit-slider-thumb {
+  appearance: none;
+  width: max(44px, var(--thumb-width));
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--thumb-color);
+}
+
+.backfill-scroll::-moz-range-thumb {
+  width: max(44px, var(--thumb-width));
+  height: 5px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--thumb-color);
 }

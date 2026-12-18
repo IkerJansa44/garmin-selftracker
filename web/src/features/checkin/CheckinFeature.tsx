@@ -251,6 +251,15 @@ export function useCheckinFeature({
     [questions, scheduleDraftSave, selectedDate],
   );
 
+  const mergeBackfill = (questionId: string, entries: CheckInEntry[]) => {
+    const saved = Object.fromEntries(entries.map((entry) => [entry.date, entry]));
+    setEntriesByDate((previous) => ({ ...previous, ...saved }));
+    const answer = saved[selectedDate]?.answers[questionId];
+    if (answer === undefined || questionId in (draftsByDate[selectedDate]?.answers ?? {})) return;
+    answersRef.current = { ...answersRef.current, [questionId]: answer };
+    setAnswers(answersRef.current);
+  };
+
   const save = async () => {
     if (draftSaveTimeoutRef.current !== null) {
       window.clearTimeout(draftSaveTimeoutRef.current);
@@ -412,7 +421,7 @@ export function useCheckinFeature({
     selectedDraft,
     selectedEntry,
     selectedRecord,
-    setEntriesByDate,
+    mergeBackfill,
     setSelectedDate,
     sleepDuration: sleepRecord?.predictors.sleepSeconds ?? null,
     syncError,

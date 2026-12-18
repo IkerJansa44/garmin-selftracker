@@ -49,7 +49,8 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { SleepWindowChart } from "./components/SleepWindowChart";
-import { QuestionAnswerInput } from "./components/QuestionAnswerInput";
+import { appliedBackfill, type BackfillDraft, QuestionBackfill } from "./components/QuestionBackfill";
+import { shiftIsoDate } from "./lib/dateAlignment";
 import { CheckinFeature, useCheckinFeature } from "./features/checkin/CheckinFeature";
 import { CheckinReminderSettings } from "./features/checkin/CheckinReminderSettings";
 import { NotificationSettings } from "./features/checkin/NotificationSettings";
@@ -93,16 +94,15 @@ import {
   type QuestionFieldDefinition,
 } from "./lib/questions";
 import {
-  fetchCheckIns,
   fetchCorrelationValues,
   fetchDashboardData,
   fetchDashboardPlotSettings,
   fetchQuestionSettings,
   dismissCorrelationNotifications,
-  saveCheckIn,
   saveDashboardPlotSettings,
   saveQuestionSettings,
   startDateRangeImport,
+  type QuestionBackfillRequest,
   type PlotAggregation,
   type CorrelationNotification,
   type PlotDirection,
@@ -128,14 +128,6 @@ gsap.registerPlugin(ScrollTrigger);
 
 type ViewKey = "dashboard" | "lab" | "checkin" | "settings";
 type MetricDirection = "higher" | "lower";
-type AnswerValue = string | number | boolean;
-type BackfillRangePreset = "none" | "all" | "7" | "14" | "30" | "custom";
-type QuestionBackfillRequest = {
-  questionId: string;
-  fromDate: string;
-  toDate: string;
-  value: AnswerValue;
-};
 const DEFAULT_TOP_CORRELATION_OUTCOME: OutcomeKey = "metric:restingHr";
 const VIEW_KEYS = new Set<ViewKey>(["dashboard", "lab", "checkin", "settings"]);
 const VIEW_BUTTONS: Array<{ key: ViewKey; label: string; icon: LucideIcon }> = [
@@ -724,57 +716,6 @@ function formatIsoDateLocal(value: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-function addIsoDateDays(value: string, days: number): string | null {
-  const parsed = parseIsoDate(value);
-  if (!parsed) {
-    return null;
-  }
-  parsed.setDate(parsed.getDate() + days);
-  return formatIsoDateLocal(parsed);
-}
-
-function buildIsoDateRange(fromDate: string, toDate: string): string[] {
-  const days = rangeDaysInclusive(fromDate, toDate);
-  if (!days || days < 1) {
-    return [];
-  }
-  return Array.from({ length: days }, (_, index) => addIsoDateDays(fromDate, index)).filter(
-    (date): date is string => Boolean(date),
-  );
-}
-
-function defaultAnswerForQuestion(question: Pick<CheckInQuestion, "inputType" | "min" | "options">): AnswerValue {
-  if (question.inputType === "slider") {
-    return question.min ?? 0;
-  }
-  if (question.inputType === "boolean") {
-    return false;
-  }
-  if (question.inputType === "multi-choice") {
-    return question.options?.[0]?.id ?? "";
-  }
-  return "";
-}
-
-function isValidQuestionAnswer(
-  question: Pick<CheckInQuestion, "inputType" | "options">,
-  value: AnswerValue,
-): boolean {
-  if (question.inputType === "boolean") {
-    return typeof value === "boolean";
-  }
-  if (question.inputType === "slider") {
-    return typeof value === "number" && Number.isFinite(value);
-  }
-  if (question.inputType === "multi-choice") {
-    return typeof value === "string" && (question.options ?? []).some((option) => option.id === value);
-  }
-  if (question.inputType === "time") {
-    return typeof value === "string" && parseClockTimeToMinutes(value) !== null;
-  }
-  return typeof value === "string" && value.trim().length > 0;
-}
-
 function parseIsoDate(value: string): Date | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return null;
@@ -790,16 +731,6 @@ function parseIsoDate(value: string): Date | null {
     return null;
   }
   return parsed;
-}
-
-function formatShortNumericDate(value: string): string {
-  const parsed = parseIsoDate(value);
-  if (!parsed) {
-    return value;
-  }
-  const day = String(parsed.getDate()).padStart(2, "0");
-  const month = String(parsed.getMonth() + 1).padStart(2, "0");
-  return `${day}/${month}/${parsed.getFullYear()}`;
 }
 
 function rangeDaysInclusive(fromDate: string, toDate: string): number | null {
@@ -1102,6 +1033,8 @@ function App() {
   const lastSavedQuestionsRef = useRef<string>("[]");
   const selectedQuestionEditorRef = useRef<HTMLDivElement | null>(null);
   const pendingQuestionScrollIdRef = useRef<string | null>(null);
+  const [firstTrackedDate, setFirstTrackedDate] = useState<string | null>(null);
+  const [backfills, setBackfills] = useState<Record<string, BackfillDraft | undefined>>({});
   const [allRecords, setAllRecords] = useState<DailyRecord[]>([]);
   const [hrZoneBounds, setHrZoneBounds] = useState<number[] | null>(null);
   const [analysisValues, setAnalysisValues] = useState<AnalysisValueRecord[]>([]);
@@ -1335,6 +1268,9 @@ function App() {
       try {
         const payload = await fetchDashboardData(365, signal);
         setAllRecords(payload.records);
+        setFirstTrackedDate(
+          payload.meta.firstTrackedDate ?? payload.records.find((row) => !row.importGap)?.date ?? null,
+        );
         setImportSummary(payload.importStatus);
         setCorrelationNotifications((payload.notifications?.correlations ?? []).filter(
           (notification) => !reviewedCorrelationTokensRef.current.has(correlationNotificationToken(notification)),
@@ -1408,7 +1344,6 @@ function App() {
     onSaved: () => loadCorrelationValues(),
   });
   const checkinEntriesByDate = checkin.entriesByDate;
-  const setCheckinEntriesByDate = checkin.setEntriesByDate;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1448,7 +1383,7 @@ function App() {
     if (pendingQuestionScrollIdRef.current !== selectedQuestionId) {
       return;
     }
-    selectedQuestionEditorRef.current?.scrollIntoView({
+    selectedQuestionEditorRef.current?.scrollIntoView?.({
       behavior: "smooth",
       block: "end",
     });
@@ -1858,11 +1793,7 @@ function App() {
     ? `${formatReadableDate(importSummary.lastImportAt.slice(0, 10))} ${formatTime(importSummary.lastImportAt)}`
     : "No completed import yet";
   const maxImportDate = formatIsoDateLocal(new Date());
-  const firstTrackedDate = allRecords[0]?.date ?? null;
-  const yesterdayDate = addIsoDateDays(maxImportDate, -1);
-  const maxBackfillDate = [allRecords.at(-1)?.date, yesterdayDate]
-    .filter((date): date is string => Boolean(date))
-    .sort()[0] ?? null;
+  const maxBackfillDate = shiftIsoDate(maxImportDate, -1);
   const runningImportDisplay = useMemo(
     () => buildImportProgressDisplay(importSummary, activeImportRange),
     [activeImportRange, importSummary],
@@ -2003,6 +1934,7 @@ function App() {
       analysisMode: "predictor_next_day",
       defaultIncluded: true,
     };
+    setQuestionBackfillMessage(null);
     pendingQuestionScrollIdRef.current = id;
     setQuestionLibrary((previous) => [...previous, question]);
     setSelectedQuestionId(id);
@@ -2019,7 +1951,7 @@ function App() {
       question.id === questionId ? { ...question, section } : question,
     );
     setQuestionLibrary(nextQuestions);
-    void persistQuestionLibrary(nextQuestions);
+    if (savedQuestionIds.has(questionId)) void persistQuestionLibrary(nextQuestions);
   };
 
   const renameQuestionSection = (source: string, target: string) => {
@@ -2037,7 +1969,7 @@ function App() {
         : question,
     );
     setQuestionLibrary(nextQuestions);
-    void persistQuestionLibrary(nextQuestions);
+    if (savedQuestionIds.has(selectedQuestionId)) void persistQuestionLibrary(nextQuestions);
   };
 
   const addQuestionSection = (section: string) => {
@@ -2063,7 +1995,8 @@ function App() {
     if (selectedQuestionId === questionId) {
       setSelectedQuestionId("");
     }
-    void persistQuestionLibrary(nextQuestions);
+    setBackfills((previous) => ({ ...previous, [questionId]: undefined }));
+    if (savedQuestionIds.has(questionId)) void persistQuestionLibrary(nextQuestions);
   };
 
   const handleQuestionSortEnd = (event: DragEndEvent) => {
@@ -2079,32 +2012,9 @@ function App() {
     });
   };
 
-  const applyQuestionBackfill = async (request: QuestionBackfillRequest): Promise<number> => {
-    const dates = buildIsoDateRange(request.fromDate, request.toDate);
-    const existingEntries = await fetchCheckIns(request.fromDate, request.toDate);
-    const existingEntriesByDate = Object.fromEntries(
-      existingEntries.entries.map((entry) => [entry.date, entry]),
-    );
-    let savedCount = 0;
-    const nextEntriesByDate = { ...checkinEntriesByDate };
-
-    for (const date of dates) {
-      const existingAnswers = existingEntriesByDate[date]?.answers ?? {};
-      const payload = await saveCheckIn(date, {
-        ...existingAnswers,
-        [request.questionId]: request.value,
-      });
-      nextEntriesByDate[payload.entry.date] = payload.entry;
-      savedCount += 1;
-    }
-
-    setCheckinEntriesByDate(nextEntriesByDate);
-    return savedCount;
-  };
-
   async function persistQuestionLibrary(
     questions: CheckInQuestion[],
-    backfillRequest?: QuestionBackfillRequest | null,
+    backfillRequest?: QuestionBackfillRequest,
   ) {
     if (isSavingQuestions) {
       return;
@@ -2113,14 +2023,24 @@ function App() {
     setQuestionSyncError(null);
     setQuestionBackfillMessage(null);
     try {
-      const payload = await saveQuestionSettings(questions);
+      // Section changes and other editors must never commit a pending backfill.
+      const pending = questions.filter(
+        (question) => question.id !== backfillRequest?.questionId && backfills[question.id],
+      );
+      const library = questions.filter((question) => !pending.includes(question));
+      const payload = backfillRequest
+        ? await saveQuestionSettings(library, undefined, backfillRequest)
+        : await saveQuestionSettings(library);
       const nextQuestions = migrateQuestionLibrary(payload.questions);
-      setQuestionLibrary(nextQuestions);
+      setQuestionLibrary([...nextQuestions, ...pending]);
       lastSavedQuestionsRef.current = JSON.stringify(nextQuestions);
-      if (backfillRequest) {
-        const savedCount = await applyQuestionBackfill(backfillRequest);
-        await loadCorrelationValues();
-        setQuestionBackfillMessage(`Backfilled ${savedCount} previous days.`);
+      if (backfillRequest && payload.backfill) {
+        const { count, entries } = payload.backfill;
+        const { questionId } = backfillRequest;
+        checkin.mergeBackfill(questionId, entries);
+        setBackfills((previous) => ({ ...previous, [questionId]: undefined }));
+        setQuestionBackfillMessage(`Backfilled ${count} previous ${count === 1 ? "day" : "days"}.`);
+        void loadCorrelationValues();
       }
     } catch (error) {
       const message =
@@ -2133,7 +2053,7 @@ function App() {
     }
   }
 
-  const handleSaveQuestions = (backfillRequest?: QuestionBackfillRequest | null) => {
+  const handleSaveQuestions = (backfillRequest?: QuestionBackfillRequest) => {
     if (!isQuestionDirty) {
       return;
     }
@@ -2332,7 +2252,10 @@ function App() {
 
       <main
         ref={mainRef}
-        className="mx-auto flex w-full max-w-[1400px] touch-pan-y flex-col gap-8"
+        className={clsx(
+          "mx-auto flex w-full max-w-[1400px] flex-col gap-8",
+          activeView !== "settings" && "touch-pan-y",
+        )}
       >
         {dataStatus !== "ready" && (
           <div
@@ -2761,6 +2684,10 @@ function App() {
                               <div ref={selectedQuestionEditorRef}>
                                 <QuestionEditor
                                   availableSections={editableSectionOptions}
+                                  draft={backfills[question.id]}
+                                  onDraftChange={(draft) => setBackfills((previous) => ({
+                                    ...previous, [question.id]: draft,
+                                  }))}
                                   firstTrackedDate={firstTrackedDate}
                                   isSaveDisabled={
                                     !isQuestionDirty
@@ -2889,7 +2816,7 @@ function SortableQuestionItem({
       onClick={onSelect}
     >
       <span>
-        <span className="block text-sm font-semibold">{question.prompt}</span>
+        <span className="block break-words text-sm font-semibold [overflow-wrap:anywhere]">{question.prompt}</span>
         <span className="block text-xs opacity-70">{question.inputType}</span>
       </span>
       <span className="inline-flex items-center gap-2" {...attributes} {...listeners}>
@@ -3243,6 +3170,8 @@ const CONDITION_OPERATOR_META: Array<{
 ];
 
 function QuestionEditor({
+  draft,
+  onDraftChange,
   availableSections,
   firstTrackedDate,
   isSaveDisabled,
@@ -3259,6 +3188,8 @@ function QuestionEditor({
   onSectionChange,
   onDelete,
 }: {
+  draft?: BackfillDraft;
+  onDraftChange: (draft?: BackfillDraft) => void;
   availableSections: string[];
   firstTrackedDate: string | null;
   isSaveDisabled: boolean;
@@ -3269,7 +3200,7 @@ function QuestionEditor({
   onAddSection: (section: string) => void;
   onRemoveSection: (section: string) => void;
   onRenameSection: (source: string, target: string) => void;
-  onSave: (backfillRequest?: QuestionBackfillRequest | null) => void;
+  onSave: (backfillRequest?: QuestionBackfillRequest) => void;
   question: CheckInQuestion;
   onPatch: (patch: Partial<CheckInQuestion>) => void;
   onSectionChange: (section: string) => void;
@@ -3278,96 +3209,24 @@ function QuestionEditor({
   const children = question.children ?? [];
   const canAddChild = children.length < 3;
   const [showAnalysisHelp, setShowAnalysisHelp] = useState(false);
-  const [showBackfillHelp, setShowBackfillHelp] = useState(false);
   const [activeConditionHelpChildId, setActiveConditionHelpChildId] = useState<string | null>(null);
   const [isDeleteConfirmationOpen, setIsDeleteConfirmationOpen] = useState(false);
   const [isSectionEditorOpen, setIsSectionEditorOpen] = useState(false);
   const [sectionEditorMode, setSectionEditorMode] = useState<"add" | "rename">("add");
   const [sectionEditorValue, setSectionEditorValue] = useState("");
-  const [isBackfillActive, setIsBackfillActive] = useState(false);
-  const [backfillAnswer, setBackfillAnswer] = useState<AnswerValue>(() =>
-    defaultAnswerForQuestion(question),
-  );
-  const [backfillRange, setBackfillRange] = useState<BackfillRangePreset>("all");
-  const [customBackfillFromDate, setCustomBackfillFromDate] = useState(firstTrackedDate ?? "");
-  const [customBackfillToDate, setCustomBackfillToDate] = useState(maxBackfillDate ?? "");
+  const backfill = appliedBackfill(draft, question, firstTrackedDate, maxBackfillDate);
   const cancelDeleteButtonRef = useRef<HTMLButtonElement>(null);
   const inputTagClass = "text-[10px] uppercase tracking-[0.12em] text-muted";
   const normalizedSection = normalizeSectionName(question.section);
   const sectionOptions = availableSections.includes(normalizedSection)
     ? availableSections
     : [...availableSections, normalizedSection];
-  const hasBackfillWindow =
-    Boolean(firstTrackedDate && maxBackfillDate && firstTrackedDate <= maxBackfillDate);
-
-  useEffect(() => {
-    setBackfillAnswer(defaultAnswerForQuestion(question));
-    setIsBackfillActive(false);
-    setShowBackfillHelp(false);
-  }, [question.id, question.inputType]);
 
   useEffect(() => {
     if (isDeleteConfirmationOpen) {
       cancelDeleteButtonRef.current?.focus();
     }
   }, [isDeleteConfirmationOpen]);
-
-  useEffect(() => {
-    if (firstTrackedDate) {
-      setCustomBackfillFromDate(firstTrackedDate);
-    }
-  }, [firstTrackedDate]);
-
-  useEffect(() => {
-    if (maxBackfillDate) {
-      setCustomBackfillToDate(maxBackfillDate);
-    }
-  }, [maxBackfillDate]);
-
-  const resolveBackfillDates = (): Pick<QuestionBackfillRequest, "fromDate" | "toDate"> | null => {
-    if (!hasBackfillWindow || !firstTrackedDate || !maxBackfillDate || backfillRange === "none") {
-      return null;
-    }
-    if (backfillRange === "all") {
-      return { fromDate: firstTrackedDate, toDate: maxBackfillDate };
-    }
-    if (backfillRange === "custom") {
-      if (!parseIsoDate(customBackfillFromDate) || !parseIsoDate(customBackfillToDate)) {
-        return null;
-      }
-      if (customBackfillFromDate < firstTrackedDate || customBackfillToDate > maxBackfillDate) {
-        return null;
-      }
-      return customBackfillFromDate <= customBackfillToDate
-        ? { fromDate: customBackfillFromDate, toDate: customBackfillToDate }
-        : null;
-    }
-
-    const start = addIsoDateDays(maxBackfillDate, -(Number(backfillRange) - 1));
-    if (!start) {
-      return null;
-    }
-    return { fromDate: start < firstTrackedDate ? firstTrackedDate : start, toDate: maxBackfillDate };
-  };
-
-  const resolvedBackfillDates = resolveBackfillDates();
-  const backfillDays = resolvedBackfillDates
-    ? rangeDaysInclusive(resolvedBackfillDates.fromDate, resolvedBackfillDates.toDate)
-    : null;
-  const isBackfillEnabled =
-    isNewQuestion && isBackfillActive && hasBackfillWindow && backfillRange !== "none";
-  const isBackfillInvalid =
-    isBackfillEnabled && (!resolvedBackfillDates || !isValidQuestionAnswer(question, backfillAnswer));
-  const buildBackfillRequest = (): QuestionBackfillRequest | null => {
-    if (!isBackfillEnabled || !resolvedBackfillDates || isBackfillInvalid) {
-      return null;
-    }
-    return {
-      questionId: question.id,
-      value: backfillAnswer,
-      ...resolvedBackfillDates,
-    };
-  };
 
   const closeSectionEditor = () => {
     setIsSectionEditorOpen(false);
@@ -3510,7 +3369,7 @@ function QuestionEditor({
           <div className="space-y-1">
             <p className={inputTagClass}>Minimum</p>
             <input
-              className="focusable min-h-11 rounded-2xl bg-panel px-3"
+              className="focusable min-h-11 w-full min-w-0 rounded-2xl bg-panel px-3"
               placeholder="Min"
               type="number"
               value={field.min ?? 0}
@@ -3520,7 +3379,7 @@ function QuestionEditor({
           <div className="space-y-1">
             <p className={inputTagClass}>Maximum</p>
             <input
-              className="focusable min-h-11 rounded-2xl bg-panel px-3"
+              className="focusable min-h-11 w-full min-w-0 rounded-2xl bg-panel px-3"
               placeholder="Max"
               type="number"
               value={field.max ?? 10}
@@ -3530,7 +3389,7 @@ function QuestionEditor({
           <div className="space-y-1">
             <p className={inputTagClass}>Step</p>
             <input
-              className="focusable min-h-11 rounded-2xl bg-panel px-3"
+              className="focusable min-h-11 w-full min-w-0 rounded-2xl bg-panel px-3"
               placeholder="Step"
               type="number"
               value={field.step ?? 1}
@@ -3550,7 +3409,7 @@ function QuestionEditor({
               <div className="space-y-1">
                 <p className={inputTagClass}>Option label</p>
                 <input
-                  className="focusable min-h-11 rounded-2xl bg-panel px-3"
+                  className="focusable min-h-11 w-full min-w-0 rounded-2xl bg-panel px-3"
                   placeholder="Label"
                   value={option.label}
                   onChange={(event) =>
@@ -3567,7 +3426,7 @@ function QuestionEditor({
               <div className="space-y-1">
                 <p className={inputTagClass}>Option score</p>
                 <input
-                  className="focusable min-h-11 rounded-2xl bg-panel px-3"
+                  className="focusable min-h-11 w-full min-w-0 rounded-2xl bg-panel px-3"
                   placeholder="Score"
                   type="number"
                   value={option.score ?? ""}
@@ -3633,6 +3492,7 @@ function QuestionEditor({
           <p className={inputTagClass}>Question prompt</p>
           <input
             className="focusable min-h-11 w-full rounded-2xl bg-panel px-3"
+            aria-label="Question prompt"
             value={question.prompt}
             onChange={(event) => onPatch({ prompt: event.target.value })}
           />
@@ -3640,7 +3500,7 @@ function QuestionEditor({
         <div className="grid gap-2 sm:grid-cols-2">
           <div className="relative space-y-1">
             <p className={inputTagClass}>Section</p>
-            <div className="flex w-full gap-2 sm:w-72">
+            <div className="flex w-full gap-2 sm:max-w-72">
               <select
                 className="focusable min-h-11 min-w-0 flex-1 rounded-2xl bg-panel px-3"
                 value={normalizedSection}
@@ -3672,15 +3532,12 @@ function QuestionEditor({
             <p className={inputTagClass}>Input type</p>
             <select
               className="focusable min-h-11 rounded-2xl bg-panel px-3"
+              aria-label="Input type"
               value={question.inputType}
-              onChange={(event) =>
-                onPatch(
-                  patchInputType(
-                    event.target.value as InputType,
-                    question,
-                  ) as Partial<CheckInQuestion>,
-                )
-              }
+              onChange={(event) => {
+                if (draft) onDraftChange({ ...draft, value: undefined, overrides: {}, applied: undefined });
+                onPatch(patchInputType(event.target.value as InputType, question));
+              }}
             >
               <option value="slider">slider</option>
               <option value="multi-choice">multi-choice</option>
@@ -3791,7 +3648,7 @@ function QuestionEditor({
             </div>
           )}
           <select
-            className="focusable min-h-11 rounded-2xl bg-panel px-3"
+            className="focusable min-h-11 max-w-full rounded-2xl bg-panel px-3"
             value={question.analysisMode}
             onChange={(event) =>
               onPatch({
@@ -3809,108 +3666,13 @@ function QuestionEditor({
         })}
 
         {isNewQuestion && (
-          <div className="rounded-2xl bg-panel p-3">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <label className="flex min-w-0 items-center gap-3 text-sm font-semibold">
-                <input
-                  className="size-4 accent-accent"
-                  type="checkbox"
-                  checked={isBackfillActive}
-                  onChange={(event) => setIsBackfillActive(event.target.checked)}
-                />
-                <span>Answer previous days</span>
-              </label>
-              <button
-                aria-label="Answer previous days help"
-                className="focusable rounded-capsule bg-subsurface p-1 text-muted transition hover:text-ink"
-                type="button"
-                onClick={() => setShowBackfillHelp((previous) => !previous)}
-              >
-                <CircleHelp className="size-4" />
-              </button>
-            </div>
-            {showBackfillHelp && (
-              <div className="mb-3 w-full max-w-sm rounded-2xl bg-subsurface p-3 text-xs text-muted shadow-soft">
-                Applies one answer to past days when saving this new question. Useful when
-                starting a new habit and you already know the answer was "No" before today.
-              </div>
-            )}
-            {isBackfillActive && !hasBackfillWindow ? (
-              <p className="rounded-2xl bg-subsurface px-3 py-2 text-xs text-muted">
-                Previous-day answers are available after at least one earlier tracked day exists.
-              </p>
-            ) : isBackfillActive ? (
-              <div className="max-w-2xl space-y-3">
-                <div className="grid gap-2 sm:grid-cols-[220px_minmax(0,320px)]">
-                  <div className="space-y-1">
-                    <p className={inputTagClass}>Range</p>
-                    <select
-                      className="focusable min-h-11 w-full rounded-2xl bg-subsurface px-3"
-                      value={backfillRange}
-                      onChange={(event) => setBackfillRange(event.target.value as BackfillRangePreset)}
-                    >
-                      <option value="all">
-                        From the start ({formatShortNumericDate(firstTrackedDate ?? "")})
-                      </option>
-                      <option value="30">Last 30 days</option>
-                      <option value="14">Last 14 days</option>
-                      <option value="7">Last 7 days</option>
-                      <option value="custom">Custom range</option>
-                      <option value="none">Do not backfill</option>
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <p className={inputTagClass}>Answer</p>
-                    {backfillRange === "none" ? (
-                      <p className="flex min-h-11 items-center rounded-2xl bg-subsurface px-3 text-xs text-muted">
-                        No previous days will be changed.
-                      </p>
-                    ) : (
-                      <QuestionAnswerInput
-                        panelClassName="bg-subsurface"
-                        question={question}
-                        value={backfillAnswer}
-                        onChange={setBackfillAnswer}
-                      />
-                    )}
-                  </div>
-                </div>
-                {backfillRange === "custom" && (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <p className={inputTagClass}>From</p>
-                      <input
-                        className="focusable min-h-11 w-full rounded-2xl bg-subsurface px-3"
-                        max={customBackfillToDate || maxBackfillDate || undefined}
-                        min={firstTrackedDate ?? undefined}
-                        type="date"
-                        value={customBackfillFromDate}
-                        onChange={(event) => setCustomBackfillFromDate(event.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <p className={inputTagClass}>To</p>
-                      <input
-                        className="focusable min-h-11 w-full rounded-2xl bg-subsurface px-3"
-                        max={maxBackfillDate ?? undefined}
-                        min={customBackfillFromDate || firstTrackedDate || undefined}
-                        type="date"
-                        value={customBackfillToDate}
-                        onChange={(event) => setCustomBackfillToDate(event.target.value)}
-                      />
-                    </div>
-                  </div>
-                )}
-                {backfillRange !== "none" && (
-                  <p className={clsx("text-xs", isBackfillInvalid ? "text-error" : "text-muted")}>
-                    {isBackfillInvalid
-                      ? "Choose a valid range and answer before saving."
-                      : `Will apply to ${backfillDays} previous day${backfillDays === 1 ? "" : "s"}.`}
-                  </p>
-                )}
-              </div>
-            ) : null}
-          </div>
+          <QuestionBackfill
+            draft={draft}
+            first={firstTrackedDate}
+            last={maxBackfillDate}
+            question={question}
+            onChange={onDraftChange}
+          />
         )}
 
         <div className="rounded-2xl bg-panel p-3">
@@ -4146,12 +3908,12 @@ function QuestionEditor({
           </div>
         </div>
       </div>
-      <div className="mt-3 flex justify-end gap-2">
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
         <button
           className="focusable min-h-11 rounded-capsule bg-panel px-4 text-sm font-semibold shadow-soft transition disabled:cursor-not-allowed disabled:opacity-60"
-          disabled={isSaveDisabled || isBackfillInvalid}
+          disabled={isSaveDisabled || (!!draft && !backfill)}
           type="button"
-          onClick={() => onSave(buildBackfillRequest())}
+          onClick={() => onSave(backfill)}
         >
           {isSaving ? "Saving..." : "Save"}
         </button>

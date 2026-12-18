@@ -360,12 +360,18 @@ def upsert_hr_zone_bounds(connection: sqlite3.Connection, bounds: list[int]) -> 
     upsert_setting_json(connection, "hr_zone_bounds", bounds)
 
 
+def first_tracked_date(connection: sqlite3.Connection) -> str | None:
+    row = connection.execute("SELECT MIN(metric_date) FROM daily_metrics").fetchone()
+    return row[0]
+
+
 def upsert_checkin_entry(
     connection: sqlite3.Connection,
     *,
     checkin_date: str,
     answers: dict[str, Any],
     completed_at: str | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     completed_timestamp = completed_at or utc_now()
     updated_at = utc_now()
@@ -385,7 +391,8 @@ def upsert_checkin_entry(
             updated_at,
         ),
     )
-    connection.commit()
+    if commit:
+        connection.commit()
     return {
         "date": checkin_date,
         "answers": answers,

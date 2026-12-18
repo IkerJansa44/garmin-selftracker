@@ -18,12 +18,18 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
+      testIgnore: "**/question-backfill.spec.ts",
       use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "iphone-webkit",
+      testMatch: "**/question-backfill.spec.ts",
+      use: { ...devices["iPhone 13"], browserName: "webkit" },
     },
   ],
   webServer: [
     {
-      command: `${PYTHON} tests/e2e/api_server.py --port 8190`,
+      command: `${PYTHON} -m tests.e2e.api_server --port 8190`,
       cwd: "..",
       reuseExistingServer: false,
       timeout: 30_000,

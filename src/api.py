@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import logging
 import math
+import re
+import sqlite3
 import threading
 from pathlib import Path
 from dataclasses import dataclass
@@ -28,6 +31,7 @@ from src.db import (
     delete_checkin_draft,
     get_checkin_drafts,
     connect_db,
+    first_tracked_date,
     get_analysis_values,
     get_checkin_entries,
     get_hr_zone_bounds,
@@ -75,6 +79,7 @@ from src.sync import run_sync
 
 logger = logging.getLogger(__name__)
 QUESTION_SETTINGS_KEY = "checkin_questions"
+LAST_BACKFILL_KEY = "last_question_backfill"
 DASHBOARD_PLOTS_SETTINGS_KEY = "dashboard_plots"
 CORRELATION_DERIVED_PREDICTORS_KEY = "correlation_derived_predictors"
 QUESTION_INPUT_TYPES = {"slider", "multi-choice", "boolean", "time", "text"}
@@ -1205,18 +1210,132 @@ def _load_derived_predictors_payload(db_path: str) -> list[dict[str, Any]]:
     return normalized if normalized is not None else []
 
 
-def _save_questions_payload(db_path: str, payload: Any) -> list[dict[str, Any]]:
-    normalized = _normalize_questions_payload(payload)
-    if normalized is None:
+def _valid_backfill_answer(question: dict[str, Any], value: Any) -> bool:
+    kind = question["inputType"]
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "slider":
+        low = question.get("min", 0)
+        high = question.get("max", 10)
+        step = question.get("step", 1)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if not (low < high and low <= value <= high and step > 0):
+            return False
+        ticks = (value - low) / step
+        return math.isfinite(ticks) and math.isclose(
+            ticks, round(ticks), rel_tol=0, abs_tol=1e-8
+        )
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if kind == "multi-choice":
+        options = [option["id"] for option in question["options"]]
+        return len(set(options)) == len(options) and value in options
+    if kind == "time":
+        return re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is not None
+    return kind == "text"
+
+
+def _backfill_date(value: Any) -> date:
+    parsed = _parse_iso_date(value, field_name="Backfill date")
+    if parsed.isoformat() != value:
+        raise ValueError("Backfill dates must be YYYY-MM-DD")
+    return parsed
+
+
+def _backfill_questions(
+    connection: sqlite3.Connection,
+    questions: list[dict[str, Any]],
+    request: Any,
+) -> dict[str, Any]:
+    required = {"questionId", "fromDate", "toDate", "value"}
+    if not isinstance(request, dict) or request.keys() - {"overrides"} != required:
+        raise ValueError("Invalid backfill fields")
+    key = request["questionId"]
+    question = next((q for q in questions if q["id"] == key), None)
+    if question is None or not _valid_backfill_answer(question, request["value"]):
+        raise ValueError("Choose a valid answer for the new question")
+
+    start = _backfill_date(request["fromDate"])
+    end = _backfill_date(request["toDate"])
+    first = first_tracked_date(connection)
+    if not first or not _backfill_date(first) <= start <= end < date.today():
+        raise ValueError("Choose dates between the first tracked day and yesterday")
+    overrides = request.get("overrides", {})
+    if not isinstance(overrides, dict) or any(
+        not start <= _backfill_date(day) <= end
+        or not _valid_backfill_answer(question, answer)
+        for day, answer in overrides.items()
+    ):
+        raise ValueError("Invalid date or answer in overrides")
+
+    current = get_setting_json(connection, QUESTION_SETTINGS_KEY) or []
+    signature = hashlib.sha256(
+        json.dumps([questions, request], sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    receipt = get_setting_json(connection, LAST_BACKFILL_KEY)
+    replay = current == questions and receipt and receipt["signature"] == signature
+    if not replay and any(
+        field["id"] == key
+        for parent in current
+        for field in [parent, *parent.get("children", [])]
+    ):
+        raise ValueError("Only a new question can answer previous days")
+
+    entries = get_checkin_entries(
+        connection, from_date=start.isoformat(), to_date=end.isoformat()
+    )
+    if replay:
+        return {"entries": entries, "count": receipt["count"]}
+
+    existing = {entry["date"]: entry for entry in entries}
+    count = 0
+    upsert_setting_json(connection, QUESTION_SETTINGS_KEY, questions)
+    for offset in range((end - start).days + 1):
+        day = (start + timedelta(days=offset)).isoformat()
+        entry = existing.get(day, {})
+        answers = entry.get("answers", {})
+        if key in answers:
+            continue
+        existing[day] = upsert_checkin_entry(
+            connection,
+            checkin_date=day,
+            answers={**answers, key: overrides.get(day, request["value"])},
+            completed_at=entry.get("completedAt"),
+            commit=False,
+        )
+        count += 1
+    upsert_setting_json(
+        connection, LAST_BACKFILL_KEY, {"signature": signature, "count": count}
+    )
+    return {"entries": [existing[day] for day in sorted(existing)], "count": count}
+
+
+def _save_question_settings(db_path: str, payload: Any) -> dict[str, Any]:
+    body = payload if isinstance(payload, dict) else {"questions": payload}
+    questions = _normalize_questions_payload(body.get("questions"))
+    if questions is None:
         raise ValueError("Invalid question payload")
+    result: dict[str, Any] = {"questions": questions}
     connection = connect_db(db_path)
     try:
         init_db(connection)
-        upsert_setting_json(connection, QUESTION_SETTINGS_KEY, normalized)
-        connection.commit()
+        with connection:
+            if "backfill" in body:
+                # Reserve the writer before checking newness or reading any answers.
+                connection.execute("BEGIN IMMEDIATE")
+                result["backfill"] = _backfill_questions(
+                    connection, questions, body["backfill"]
+                )
+            else:
+                upsert_setting_json(connection, QUESTION_SETTINGS_KEY, questions)
     finally:
         connection.close()
-    return normalized
+    return result
+
+
+def _save_questions_payload(db_path: str, payload: Any) -> list[dict[str, Any]]:
+    return _save_question_settings(db_path, payload)["questions"]
 
 
 def _save_dashboard_plots_payload(db_path: str, payload: Any) -> list[dict[str, Any]]:
@@ -1596,6 +1715,7 @@ def _load_dashboard_payload(
         """
     ).fetchone()
 
+    first_tracked = first_tracked_date(connection)
     hr_zone_bounds = get_hr_zone_bounds(connection)
     correlation_notifications = load_correlation_notifications(connection)
     connection.close()
@@ -1744,6 +1864,7 @@ def _load_dashboard_payload(
             "source": "sqlite",
             "days": days,
             "availableDays": available_days,
+            "firstTrackedDate": first_tracked,
         },
         "hrZoneBounds": hr_zone_bounds,
         "notifications": {
@@ -2082,17 +2203,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/questions":
-            questions_payload = (
-                raw_payload.get("questions")
-                if isinstance(raw_payload, dict)
-                else raw_payload
-            )
             self._send_operation(
-                lambda: _save_questions_payload(self.db_path, questions_payload),
+                lambda: _save_question_settings(self.db_path, raw_payload),
                 failure_log="Failed to save question settings",
                 failure_error="Failed to save question settings",
                 invalid_error="Invalid question settings payload",
-                wrap=lambda payload: {"questions": payload},
             )
             return
 
